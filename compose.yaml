@@ -1,0 +1,151 @@
+name: activitypub-in-rails
+
+x-rails: &rails
+  image: activitypub-in-rails:${APP_SOURCE_REF:-27e45aaebdaaf7dfd67902881fc30f52b95de56d}
+  pull_policy: never
+  environment:
+    RAILS_ENV: production
+    RAILS_LOG_TO_STDOUT: "1"
+    ACTIVITYPUB_ORIGIN: "https://${DOMAIN:?Set DOMAIN in .env}"
+    SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Set SECRET_KEY_BASE in .env}
+    DATABASE_URL: "postgresql://activitypub:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/activitypub"
+  init: true
+  stop_grace_period: 30s
+
+services:
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: activitypub
+      POSTGRES_USER: activitypub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "activitypub", "-d", "activitypub"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *rails
+    command: ["bin/rails", "db:prepare"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    <<: *rails
+    restart: unless-stopped
+    build:
+      context: "https://github.com/prp-e/activitypub-in-rails.git#${APP_SOURCE_REF:-27e45aaebdaaf7dfd67902881fc30f52b95de56d}"
+      dockerfile_inline: |
+        FROM ruby:4.0.5-slim-bookworm AS build
+        WORKDIR /app
+        RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev \
+            && rm -rf /var/lib/apt/lists/*
+        COPY . .
+        RUN BUNDLE_FROZEN=false bundle lock --add-platform "$$(ruby -e 'print Gem::Platform.local')" \
+            && BUNDLE_FROZEN=false bundle lock --add-checksums \
+            && BUNDLE_WITHOUT=development:test BUNDLE_FROZEN=true bundle install
+        ENV BUNDLE_WITHOUT=development:test BUNDLE_FROZEN=true
+        RUN ACTIVITYPUB_ORIGIN=https://build.invalid RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 \
+            bin/rails assets:precompile && rm -f tmp/local_secret.txt
+
+        FROM ruby:4.0.5-slim-bookworm
+        WORKDIR /app
+        ENV RAILS_ENV=production BUNDLE_WITHOUT=development:test BUNDLE_FROZEN=true
+        RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
+            && rm -rf /var/lib/apt/lists/* \
+            && groupadd --system --gid 10001 rails \
+            && useradd --system --uid 10001 --gid rails --home-dir /app rails
+        COPY --from=build /usr/local/bundle /usr/local/bundle
+        COPY --from=build --chown=rails:rails /app /app
+        USER rails
+    command: ["bin/rails", "server", "-b", "0.0.0.0", "-p", "3000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - ruby
+        - -rnet/http
+        - -e
+        - "origin = URI(ENV.fetch('ACTIVITYPUB_ORIGIN')); response = Net::HTTP.get_response(URI('http://127.0.0.1:3000/up'), {'Host' => origin.host}); exit(response.is_a?(Net::HTTPSuccess) ? 0 : 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  worker:
+    <<: *rails
+    restart: unless-stopped
+    command: ["bin/rails", "activity_pub:deliver"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: nginx_site
+        target: /etc/nginx/conf.d/default.conf
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /var/www/activitypub-acme:/var/www/activitypub-acme:ro
+
+configs:
+  nginx_site:
+    content: |
+      upstream rails_backend {
+          zone rails_backend 64k;
+          resolver 127.0.0.11 valid=10s ipv6=off;
+          server web:3000 resolve;
+      }
+
+      server {
+          listen 80;
+          listen [::]:80;
+          server_name ${DOMAIN:?Set DOMAIN in .env};
+
+          location ^~ /.well-known/acme-challenge/ {
+              root /var/www/activitypub-acme;
+              try_files $$uri =404;
+          }
+
+          location / {
+              return 308 https://${DOMAIN:?Set DOMAIN in .env}$$request_uri;
+          }
+      }
+
+      server {
+          listen 443 ssl;
+          listen [::]:443 ssl;
+          server_name ${DOMAIN:?Set DOMAIN in .env};
+          ssl_certificate /etc/letsencrypt/live/${DOMAIN:?Set DOMAIN in .env}/fullchain.pem;
+          ssl_certificate_key /etc/letsencrypt/live/${DOMAIN:?Set DOMAIN in .env}/privkey.pem;
+          ssl_protocols TLSv1.2 TLSv1.3;
+
+          location / {
+              proxy_pass http://rails_backend;
+              proxy_http_version 1.1;
+              proxy_set_header Connection "";
+              proxy_set_header Host $$host;
+              proxy_set_header X-Forwarded-Host $$host;
+              proxy_set_header X-Forwarded-Proto https;
+              proxy_set_header X-Forwarded-Port 443;
+              proxy_set_header X-Forwarded-For $$remote_addr;
+          }
+      }
+
+volumes:
+  postgres_data:
