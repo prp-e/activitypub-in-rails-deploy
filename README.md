@@ -4,7 +4,32 @@ This Compose stack runs the Rails web app, its ActivityPub delivery worker,
 PostgreSQL, and Nginx on one Linux server. Nginx serves HTTPS. PostgreSQL keeps
 accounts, posts, signing keys, and pending deliveries in a named volume.
 
-## 1. Prepare the host
+## Deploy interactively
+
+On your Linux server, install Docker Engine with BuildKit, Docker Compose
+2.23.1 or later, Certbot 2.3 or later, OpenSSL, curl, and `flock` (from
+util-linux). Point DNS at the server first and open inbound ports 80 and 443.
+
+```sh
+git clone https://github.com/prp-e/activitypub-in-rails-deploy.git
+cd activitypub-in-rails-deploy
+./deploy.sh
+```
+
+Enter your hostname, such as `social.example.com`. Certbot may prompt for an
+email address and agreement to the certificate authority's terms. The script
+creates `.env` with private permissions, obtains or reuses the HTTPS certificate,
+builds the Rails image, starts the services, and checks HTTPS and the delivery
+worker.
+
+Rerun the script from the same checkout and press Enter to reuse the saved
+hostname and secrets. After the first successful deployment, follow the
+[certificate renewal instructions](#renew-certificates-and-update) so
+Certbot can renew while Nginx is running.
+
+## Deploy manually
+
+### 1. Prepare the host
 
 - Install Docker Engine with BuildKit and Docker Compose **2.23.1 or later**.
   Install Certbot **2.3 or later** and OpenSSL on the host.
@@ -14,7 +39,7 @@ accounts, posts, signing keys, and pending deliveries in a named volume.
 - Make sure ports 80 and 443 are available. Certbot takes port 80 briefly
   during initial certificate issuance. Nginx takes both ports when the stack starts.
 
-## 2. Configure the domain and obtain a certificate
+### 2. Configure the domain and obtain a certificate
 
 Run these commands on the deployment server. Replace `social.example.com`
 with your hostname before continuing.
@@ -22,7 +47,6 @@ with your hostname before continuing.
 ```sh
 git clone https://github.com/prp-e/activitypub-in-rails-deploy.git
 cd activitypub-in-rails-deploy
-printf '/.env\n/activitypub.dump\n' >> .git/info/exclude
 
 DOMAIN=social.example.com
 (
@@ -41,7 +65,7 @@ PostgreSQL URL, so keep it in the generated hexadecimal format. The same
 hostname is used for TLS and for every federated actor and post identifier.
 Changing it after federation starts changes those identifiers.
 
-## 3. Build and start
+### 3. Build and start
 
 ```sh
 docker compose config --quiet
@@ -57,7 +81,7 @@ then starts Rails and the worker. An exit status of zero for `migrate` is
 expected. If startup fails, check `docker compose logs postgres migrate web
 worker nginx` for the cause.
 
-## 4. Verify federation in Mastodon
+## Verify federation in Mastodon
 
 1. Open `https://<your-domain>`, sign up, and open your Rails profile.
 2. In Mastodon, search for your full `@username@your-domain` address. Follow
@@ -75,7 +99,7 @@ curl -fsS -H 'Accept: application/activity+json' "https://$DOMAIN/users/alice"
 The WebFinger response should link to the actor URL, and the actor response
 should include the same HTTPS origin and a public key.
 
-## 5. Renew certificates and update
+## Renew certificates and update
 
 Switch Certbot to Nginx's ACME webroot so renewals can work while the stack is up.
 
